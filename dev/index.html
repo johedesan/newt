@@ -3,9 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>[DEV] Newt — Newton Manuscript Correction Interface v1.28-dev1</title>
+    <title>[DEV] Newt — Newton Manuscript Correction Interface v1.29-dev1</title>
 
-    <!-- Newt v1.28-dev1 — see CHANGELOG.md -->
+    <!-- Newt v1.29-dev1 — see CHANGELOG.md -->
 
     <!-- Cache-control hints for GitHub Pages, which doesn't allow setting real
          HTTP cache headers. Meta tags are honoured inconsistently across
@@ -1666,6 +1666,252 @@
     </style>
 </head>
 <body>
+<!-- ── DEV BUILD BADGE (remove this block + "[DEV]" in <title> when promoting to stable) ── -->
+<div id="newtDevBadge" style="position:fixed; left:10px; bottom:10px; z-index:99999;
+     background:#C0392B; color:#fff; font:bold 12px/1 system-ui,sans-serif;
+     padding:6px 10px; border-radius:4px; box-shadow:0 1px 4px rgba(0,0,0,.3);
+     pointer-events:none;">DEV v1.29-dev1 · IndexedDB storage</div>
+<div id="newtStorageLoading" style="position:fixed; inset:0; z-index:99998; background:rgba(255,255,255,.85);
+     display:flex; align-items:center; justify-content:center; font:15px system-ui,sans-serif; color:#555;">Loading Newt data&#x2026;</div>
+<script>
+// ═══════════════════════════════════════════════════════════════════
+// NEWT STORAGE — v1.29 (Dec 2026)
+// Newt used to keep every unit in the browser's localStorage, which holds
+// only about 5 MB per site (10 MB as Chrome counts it), shared by /newt/
+// and /newt/dev/. When it filled up, saving failed ("exceeded the quota").
+//
+// From v1.29 Newt keeps its data in IndexedDB, which can hold hundreds of
+// MB or more. To change as little of Newt as possible, `newtStorage` works
+// like localStorage (getItem, setItem, removeItem, key, length): all data
+// is read into memory when Newt opens, and every change is written to
+// IndexedDB straight away in the background. Newt's own scripts start only
+// once the data is loaded.
+//
+// The first time, everything Newt had in localStorage is copied over.
+// localStorage is left untouched (the older Newt still reads it) until the
+// user frees it in Settings → Import & Export → Storage. If the older Newt
+// is used again afterwards, units it changed are picked up on the next start.
+// If IndexedDB cannot be opened (some private windows), Newt falls back to
+// localStorage as before and says so.
+// ═══════════════════════════════════════════════════════════════════
+(function () {
+    'use strict';
+    var DB_NAME = 'newt', DB_VERSION = 1, KV = 'kv', META = 'meta';
+    var map = new Map();
+    var keysCache = null;
+    var db = null;
+    var backend = 'indexeddb';
+    var pending = 0, waiters = [];
+    var notices = [];          // messages to show once Newt's status bar exists
+    var bc = ('BroadcastChannel' in window) ? new BroadcastChannel('newt-storage') : null;
+
+    function ownKey(k) { return typeof k === 'string' && (k.indexOf('newt') === 0 || k.indexOf('newton_') === 0); }
+
+    function hash(s) {         // FNV-1a, enough to tell whether a localStorage value changed
+        var h = 0x811c9dc5;
+        for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+        return (h >>> 0).toString(16) + ':' + s.length;
+    }
+
+    function notify(msg, type) {
+        if (typeof window.showStatus === 'function') { try { window.showStatus(msg, type || 'success'); return; } catch (e) {} }
+        notices.push([msg, type]);
+    }
+
+    function failed(err) {
+        var name = (err && (err.name || err.message)) || String(err);
+        console.error('Newt storage write failed:', err);
+        var msg = '\u274C Saving to browser storage failed (' + name + '). ' +
+                  'Export a full backup now (Settings \u2192 Import & Export) and do not close this tab.';
+        notify(msg, 'error');
+        if (typeof window.showStatus !== 'function') alert(msg);
+    }
+
+    function done() {
+        pending--;
+        if (pending === 0) { var w = waiters; waiters = []; w.forEach(function (f) { f(); }); }
+    }
+
+    function write(k, v) {                       // v === null: delete
+        pending++;
+        if (backend === 'localStorage') {
+            try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); }
+            catch (e) { failed(e); }
+            done();
+            return;
+        }
+        try {
+            var tx = db.transaction(KV, 'readwrite');
+            var st = tx.objectStore(KV);
+            if (v === null) st.delete(k); else st.put(v, k);
+            tx.oncomplete = done;
+            tx.onerror = function (e) { e.preventDefault(); };
+            tx.onabort = function () { failed(tx.error); done(); };
+        } catch (e) { failed(e); done(); }
+    }
+
+    function broadcast(k, v) { if (bc) { try { bc.postMessage({ k: k, v: v }); } catch (e) {} } }
+    if (bc) bc.onmessage = function (ev) {       // another Newt tab saved something: keep this tab's copy in step
+        var d = ev.data || {};
+        if (typeof d.k !== 'string') return;
+        if (d.v === null) { if (map.delete(d.k)) keysCache = null; }
+        else { if (!map.has(d.k)) keysCache = null; map.set(d.k, d.v); }
+    };
+
+    var api = {
+        getItem: function (k) { k = String(k); return map.has(k) ? map.get(k) : null; },
+        setItem: function (k, v) {
+            k = String(k); v = String(v);
+            if (!map.has(k)) keysCache = null;
+            map.set(k, v); write(k, v); broadcast(k, v);
+        },
+        removeItem: function (k) {
+            k = String(k);
+            if (map.delete(k)) { keysCache = null; write(k, null); broadcast(k, null); }
+        },
+        key: function (i) { if (!keysCache) keysCache = Array.from(map.keys()); return i < keysCache.length ? keysCache[i] : null; },
+        get length() { return map.size; },
+        keys: function () { return Array.from(map.keys()); },
+        // Resolves when every change so far is safely written (used before reloading the page)
+        flush: function () { return new Promise(function (res) { if (pending === 0) res(); else waiters.push(res); }); },
+        backend: function () { return backend; },
+        size: function () { var n = 0; map.forEach(function (v, k) { n += (k.length + v.length) * 2; }); return n; },
+        notices: notices,
+        ready: null
+    };
+    window.newtStorage = api;
+
+    window.addEventListener('beforeunload', function (e) {
+        if (pending > 0) { e.preventDefault(); e.returnValue = 'Newt is still saving.'; return e.returnValue; }
+    });
+
+    // ── IndexedDB helpers ───────────────────────────────────────────
+    function req(r) { return new Promise(function (res, rej) { r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; }); }
+    function openDB() {
+        return new Promise(function (res, rej) {
+            if (!('indexedDB' in window)) { rej(new Error('IndexedDB not available')); return; }
+            var r = indexedDB.open(DB_NAME, DB_VERSION);
+            r.onupgradeneeded = function () {
+                var d = r.result;
+                if (!d.objectStoreNames.contains(KV)) d.createObjectStore(KV);
+                if (!d.objectStoreNames.contains(META)) d.createObjectStore(META);
+            };
+            r.onsuccess = function () { res(r.result); };
+            r.onerror = function () { rej(r.error); };
+            r.onblocked = function () { rej(new Error('IndexedDB blocked by another tab')); };
+        });
+    }
+    function txDone(tx) { return new Promise(function (res, rej) { tx.oncomplete = res; tx.onabort = function () { rej(tx.error); }; tx.onerror = function (e) { e.preventDefault(); }; }); }
+
+    async function load() {
+        try {
+            db = await openDB();
+            var tx = db.transaction([KV, META], 'readonly');
+            var keys = await req(tx.objectStore(KV).getAllKeys());
+            var vals = await req(tx.objectStore(KV).getAll());
+            var seen = (await req(tx.objectStore(META).get('lsSeen'))) || {};
+            for (var i = 0; i < keys.length; i++) map.set(String(keys[i]), String(vals[i]));
+
+            // Copy from localStorage: every Newt key the first time; afterwards only
+            // keys the older Newt has added or changed since they were last copied.
+            var copy = [], firstRun = keys.length === 0 && Object.keys(seen).length === 0;
+            var lsKeys = [];
+            try { for (var j = 0; j < localStorage.length; j++) { var lk = localStorage.key(j); if (ownKey(lk)) lsKeys.push(lk); } } catch (e) {}
+            lsKeys.forEach(function (lk) {
+                var v = localStorage.getItem(lk); if (v === null) return;
+                var h = hash(v);
+                if (seen[lk] !== h) { copy.push([lk, v]); seen[lk] = h; }
+            });
+            if (copy.length) {
+                var wtx = db.transaction([KV, META], 'readwrite');
+                copy.forEach(function (p) { wtx.objectStore(KV).put(p[1], p[0]); map.set(p[0], p[1]); });
+                wtx.objectStore(META).put(seen, 'lsSeen');
+                await txDone(wtx);
+                notices.push([firstRun
+                    ? '\u2705 Newt now keeps its data in a larger browser store (IndexedDB): ' + copy.length + ' entries copied from the old storage.'
+                    : '\u2139\uFE0F Copied from an older Newt (changed there since): ' + copy.map(function (p) { return p[0].replace(/^newt_/, ''); }).slice(0, 6).join(', ') + (copy.length > 6 ? ' \u2026 (' + copy.length + ' in all)' : '') + '.', 'success']);
+            }
+        } catch (e) {
+            console.warn('Newt: IndexedDB unavailable, using localStorage', e);
+            backend = 'localStorage';
+            db = null; map.clear();
+            try { for (var n = 0; n < localStorage.length; n++) { var k = localStorage.key(n); if (ownKey(k)) map.set(k, localStorage.getItem(k)); } } catch (e2) {}
+            notices.push(['\u26A0\uFE0F Newt could not open its larger store (IndexedDB) in this browser window and is using the old, small storage. Saving may fail when it is full.', 'error']);
+        }
+        keysCache = null;
+        try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) {}
+    }
+
+    // ── Start Newt's own scripts once the data is in memory ────────
+    function domReady() { return new Promise(function (res) { if (document.readyState !== 'loading') res(); else document.addEventListener('DOMContentLoaded', res, { once: true }); }); }
+    api.ready = Promise.all([load(), domReady()]).then(function () {
+        var blocks = document.querySelectorAll('script[type="text/newt-deferred"]');
+        Array.prototype.forEach.call(blocks, function (old) {
+            var s = document.createElement('script');
+            s.text = old.text;
+            old.parentNode.replaceChild(s, old);          // inline scripts run as they are inserted, in order
+        });
+        document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
+        var cover = document.getElementById('newtStorageLoading'); if (cover) cover.remove();
+        setTimeout(function () {
+            notices.splice(0).forEach(function (n) { notify(n[0], n[1]); });
+            if (window.newtCheckStorageWarning) window.newtCheckStorageWarning();
+        }, 400);
+    });
+})();
+
+// ── Storage meter and clean-up (Settings → Import & Export → Storage) ─
+function newtUpdateStorageMeter() {
+    var el = document.getElementById('sStorageMeter');
+    if (!el) return;
+    var mb = function (b) { return (b / 1048576).toFixed(1) + ' MB'; };
+    var oldBytes = 0, oldKeys = 0;
+    try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && (k.indexOf('newt') === 0 || k.indexOf('newton_') === 0)) { oldKeys++; oldBytes += (k.length + (localStorage.getItem(k) || '').length) * 2; } } } catch (e) {}
+    var line = 'Newt data: ' + mb(newtStorage.size()) + ' in ' + newtStorage.length + ' entries, kept in ' +
+        (newtStorage.backend() === 'indexeddb' ? 'IndexedDB (the larger store)' : 'localStorage (the old, small store)') + '.';
+    var free = document.getElementById('sFreeOldBlock');
+    if (free) free.style.display = (newtStorage.backend() === 'indexeddb' && oldKeys > 0) ? 'flex' : 'none';
+    el.innerHTML = line + (oldKeys ? '<br>Old copy still in localStorage: ' + mb(oldBytes) + ' in ' + oldKeys + ' entries.' : '');
+    if (navigator.storage && navigator.storage.estimate) {
+        navigator.storage.estimate().then(function (est) {
+            var p = Promise.resolve(null);
+            if (navigator.storage.persisted) p = navigator.storage.persisted();
+            p.then(function (pers) {
+                el.innerHTML += '<br>Browser storage for this site: ' + mb(est.usage || 0) + ' used of about ' + mb(est.quota || 0) +
+                    (pers === true ? ' · kept permanently' : pers === false ? ' · may be cleared by the browser if the disk fills: keep exporting backups' : '') + '.';
+            });
+        });
+    }
+}
+
+function newtCheckStorageWarning() {
+    if (!(navigator.storage && navigator.storage.estimate)) return;
+    navigator.storage.estimate().then(function (est) {
+        if (est.quota && est.usage / est.quota > 0.8 && typeof showStatus === 'function')
+            showStatus('\u26A0\uFE0F Browser storage for Newt is over 80% full (' + Math.round(100 * est.usage / est.quota) + '%). Export a full backup and archive projects you are not using.', 'error');
+    });
+}
+
+function newtFreeOldStorage() {
+    if (newtStorage.backend() !== 'indexeddb') return;
+    // Remove only keys the new store also holds
+    var rm = [], keep = 0;
+    for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (!(k && (k.indexOf('newt') === 0 || k.indexOf('newton_') === 0))) continue;
+        if (newtStorage.getItem(k) !== null) rm.push(k); else keep++;
+    }
+    if (!rm.length) { showStatus('Nothing to free: no old Newt data in localStorage.', 'success'); return; }
+    if (!confirm('Free the old storage?\n\n' + rm.length + ' entries of the old copy will be removed from localStorage. ' +
+        'Your data stays in the new store (IndexedDB).\n\nThe older Newt version (v1.28 and before) will then show no data in this browser. ' +
+        'Export a full backup first if you have not done so today.')) return;
+    rm.forEach(function (k) { localStorage.removeItem(k); });
+    showStatus('\u2705 Freed ' + rm.length + ' old entries from localStorage' + (keep ? ' (' + keep + ' kept: not in the new store)' : '') + '.', 'success');
+    newtUpdateStorageMeter();
+}
+
+</script>
+
 
 <!-- v1.28: page note popup -->
 <div id="pageNoteModal" class="pn-modal" style="display:none">
@@ -1679,13 +1925,6 @@
     </div>
   </div>
 </div>
-
-<!-- ── DEV BUILD BADGE (remove this block + "[DEV]" in <title> when promoting to stable) ── -->
-<div id="newtDevBadge" style="position:fixed; left:10px; bottom:10px; z-index:99999;
-     background:#C0392B; color:#fff; font:bold 12px/1 system-ui,sans-serif;
-     padding:6px 10px; border-radius:4px; box-shadow:0 1px 4px rgba(0,0,0,.3);
-     pointer-events:none; letter-spacing:.04em;">DEV BUILD v1.28-dev1 — test version</div>
-<!-- ── END DEV BUILD BADGE ── -->
 
 <!-- ── Migration banner (v29a) ────────────────────────────────────────
      Shown when old newton_* keys are detected. Blocks the interface
@@ -2499,13 +2738,13 @@
     </div>
 </div>
 
-<script>
+<script type="text/newt-deferred">
 // ── Storage prefix (v29b) ─────────────────────────────────────────
 // Defined here at the top of the first script block so it is available
 // before populateFolioDropdown() and initializeTable() run at parse time.
 // Default value; overwritten at runtime by the project selector.
 var STORAGE_PREFIX = 'newt_ms_add_3965_';
-var NEWT_VERSION = 'newt_v1_28';   // v1.27: stamped into config/backup exports
+var NEWT_VERSION = 'newt_v1_29';   // v1.28: stamped into config/backup exports
 
 // Global state
 let cvColumnVisible = false; // Default to hidden
@@ -3772,7 +4011,7 @@ function getSelectedCells() {
     return cells;
 }
 
-// Save work to localStorage
+// Save work to newtStorage
 function saveWork() {
     const select = document.getElementById('folioId');
     const folioId = select.value.trim();
@@ -3858,7 +4097,7 @@ function saveWork() {
 
     // Preserve existing cluster data if present
     try {
-        const existing = localStorage.getItem(STORAGE_PREFIX + folioId);
+        const existing = newtStorage.getItem(STORAGE_PREFIX + folioId);
         if (existing) {
             const prev = JSON.parse(existing);
             if (prev.cluster)          saveData.cluster          = prev.cluster;
@@ -3880,9 +4119,9 @@ function saveWork() {
     }
     
     try {
-        localStorage.setItem(STORAGE_PREFIX + folioId, JSON.stringify(saveData));
+        newtStorage.setItem(STORAGE_PREFIX + folioId, JSON.stringify(saveData));
         showStatus('✅ Saved: "' + folioId + '" at ' + new Date().toLocaleTimeString(), 'success');
-        if (localStorage.getItem('newt_drive_autobackup') === '1') {
+        if (newtStorage.getItem('newt_drive_autobackup') === '1') {
             driveBackupNow(true); // silent=true - don't show a status message on every single save
         }
     } catch (error) {
@@ -3891,7 +4130,7 @@ function saveWork() {
     }
 }
 
-// Delete a folio and all its saved data from localStorage
+// Delete a folio and all its saved data from newtStorage
 function deleteFolio() {
     const select = document.getElementById('folioId');
     const folioId = select.value.trim();
@@ -3914,8 +4153,8 @@ function deleteFolio() {
         return;
     }
 
-    // Remove from localStorage
-    localStorage.removeItem(STORAGE_PREFIX + folioId);
+    // Remove from newtStorage
+    newtStorage.removeItem(STORAGE_PREFIX + folioId);
 
     // Remove from dropdown
     for (let i = select.options.length - 1; i >= 0; i--) {
@@ -3935,7 +4174,7 @@ function deleteFolio() {
     showStatus('🗑 Folio "' + folioId + '" deleted.', 'success');
 }
 
-// Rename the current folio — updates localStorage key, dropdown, and saved data
+// Rename the current folio — updates newtStorage key, dropdown, and saved data
 function renameFolio() {
     const select = document.getElementById('folioId');
     const oldId = select.value.trim();
@@ -3955,25 +4194,25 @@ function renameFolio() {
     }
 
     // Check for collision
-    if (localStorage.getItem(STORAGE_PREFIX + trimmed)) {
+    if (newtStorage.getItem(STORAGE_PREFIX + trimmed)) {
         if (!confirm('A folio named "' + trimmed + '" already exists. Overwrite it?')) return;
     }
 
     // Copy data to new key (update the stored folio ID field too)
-    const existing = localStorage.getItem(STORAGE_PREFIX + oldId);
+    const existing = newtStorage.getItem(STORAGE_PREFIX + oldId);
     if (existing) {
         try {
             const data = JSON.parse(existing);
             data.folio = trimmed;
-            localStorage.setItem(STORAGE_PREFIX + trimmed, JSON.stringify(data));
+            newtStorage.setItem(STORAGE_PREFIX + trimmed, JSON.stringify(data));
         } catch(e) {
             // If parse fails, copy raw
-            localStorage.setItem(STORAGE_PREFIX + trimmed, existing);
+            newtStorage.setItem(STORAGE_PREFIX + trimmed, existing);
         }
     }
 
     // Remove old key
-    localStorage.removeItem(STORAGE_PREFIX + oldId);
+    newtStorage.removeItem(STORAGE_PREFIX + oldId);
 
     // Update dropdown: rename the current option
     for (let i = 0; i < select.options.length; i++) {
@@ -3991,7 +4230,7 @@ function renameFolio() {
     showStatus('✏️ Folio renamed: "' + oldId + '" → "' + trimmed + '"', 'success');
 }
 
-// Load work from localStorage
+// Load work from newtStorage
 
 // Helper: Convert old HTML-saved markup back to symbols
 function convertHTMLToMarkup(htmlString) {
@@ -4088,7 +4327,7 @@ function loadWork() {
         return;
     }
     
-    const saved = localStorage.getItem(STORAGE_PREFIX + folioId);
+    const saved = newtStorage.getItem(STORAGE_PREFIX + folioId);
     if (!saved) {
         showStatus('❌ No saved work found for "' + folioId + '". Check dropdown for available folios.', 'error');
         return;
@@ -5038,8 +5277,8 @@ function populateFolioDropdown() {
     
     // Get all saved folios
     const saves = [];
-    for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
+    for (let i = 0; i < newtStorage.length; i++) {
+        const key = newtStorage.key(i);
         if (key.startsWith(STORAGE_PREFIX)) {
             const folioId = key.replace(STORAGE_PREFIX, '');
             // Skip known non-unit keys (viewer state, locks, config, clusters, etc.)
@@ -5047,7 +5286,7 @@ function populateFolioDropdown() {
                 folioId === 'clusters' || folioId.startsWith('toolbar_') ||
                 folioId === 'enhancementVersion') continue;
             try {
-                const data = JSON.parse(localStorage.getItem(key));
+                const data = JSON.parse(newtStorage.getItem(key));
                 // Must be an object with a timestamp to be a unit
                 if (!data || typeof data !== 'object' || !data.timestamp) continue;
                 saves.push({
@@ -5108,7 +5347,7 @@ let previousFolioIndex = 0; // Track previous selection for Cancel restoration
 function checkFolioOverwrite(folioId) {
     if (!folioId || !folioId.trim()) return true; // empty — let normal validation handle it
     const trimmed = folioId.trim();
-    if (localStorage.getItem(STORAGE_PREFIX + trimmed)) {
+    if (newtStorage.getItem(STORAGE_PREFIX + trimmed)) {
         return confirm(
             '⚠️ A folio named "' + trimmed + '" already exists with saved data.\n\n' +
             'Creating a new page with this ID will overwrite all existing content for this folio.\n\n' +
@@ -5866,7 +6105,7 @@ function _currentUnitOK() {
 function _persistUnitMeta() {
     if (!_metaUnit) return;
     const key = STORAGE_PREFIX + _metaUnit;
-    const raw = localStorage.getItem(key);
+    const raw = newtStorage.getItem(key);
     if (!raw) return;                       // unit not saved yet — saveWork() will include it
     try {
         const obj = JSON.parse(raw);
@@ -5875,7 +6114,7 @@ function _persistUnitMeta() {
         const sec = _timerTotal();
         if (sec > 0) obj.timeSeconds = sec; else delete obj.timeSeconds;
         if (_pageNote) obj.pageNote = _pageNote; else delete obj.pageNote;   // v1.28
-        localStorage.setItem(key, JSON.stringify(obj));
+        newtStorage.setItem(key, JSON.stringify(obj));
     } catch (e) { console.warn('Could not save tier/timer:', e); }
 }
 function toggleTimer() { _timerStartedAt ? pauseTimer() : startTimer(); }
@@ -6023,7 +6262,7 @@ function toggleLayoutGroup(show) {
         if (!el) return;
         el.style.display = show ? (id === 'r2-layout' ? 'flex' : 'block') : 'none';
     });
-    localStorage.setItem(STORAGE_PREFIX + 'toolbar_layout', show ? '1' : '0');
+    newtStorage.setItem(STORAGE_PREFIX + 'toolbar_layout', show ? '1' : '0');
 }
 function _closeLayMenus() { ['posMenu', 'spMenu'].forEach(id => { const m = document.getElementById(id); if (m) m.classList.remove('open'); }); }
 function togglePosMenu() { const m = document.getElementById('posMenu'); const o = m.classList.contains('open'); _closeLayMenus(); if (!o) m.classList.add('open'); }
@@ -6412,7 +6651,7 @@ document.addEventListener('focusin', function(e) {
 
 // ═══════════════════════════════════════════════════════════════════
 // MIGRATION SYSTEM — v29a
-// Detects old newton_* localStorage keys, requires backup export,
+// Detects old newton_* newtStorage keys, requires backup export,
 // then migrates to newt_ms_add_3965_* namespace.
 // Old keys are intentionally preserved until explicit cleanup.
 // ═══════════════════════════════════════════════════════════════════
@@ -6424,15 +6663,15 @@ const NEW_PREFIX = 'newt_' + NEW_PROJECT_ID + '_';
 
 function detectOldKeys() {
     const oldKeys = [];
-    for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
+    for (let i = 0; i < newtStorage.length; i++) {
+        const key = newtStorage.key(i);
         if (key && key.startsWith(OLD_PREFIX)) oldKeys.push(key);
     }
     return oldKeys;
 }
 
 function checkMigrationNeeded() {
-    if (localStorage.getItem(MIGRATION_COMPLETE_KEY)) return; // already done
+    if (newtStorage.getItem(MIGRATION_COMPLETE_KEY)) return; // already done
     const oldKeys = detectOldKeys();
     if (oldKeys.length === 0) return; // nothing to migrate
 
@@ -6455,14 +6694,14 @@ function checkMigrationNeeded() {
 
 function migrationExportBackup() {
     const backup = {
-        description: 'Newt v28s full localStorage backup — exported before v29a migration',
+        description: 'Newt v28s full newtStorage backup — exported before v29a migration',
         exported: new Date().toISOString(),
-        totalKeys: localStorage.length,
+        totalKeys: newtStorage.length,
         data: {}
     };
-    for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        backup.data[key] = localStorage.getItem(key);
+    for (let i = 0; i < newtStorage.length; i++) {
+        const key = newtStorage.key(i);
+        backup.data[key] = newtStorage.getItem(key);
     }
     const blob = new Blob([JSON.stringify(backup, null, 2)], {type: 'application/json'});
     const a = document.createElement('a');
@@ -6485,18 +6724,18 @@ function migrationProceed() {
     let migrated = 0;
 
     oldKeys.forEach(oldKey => {
-        const value = localStorage.getItem(oldKey);
+        const value = newtStorage.getItem(oldKey);
         if (value === null) return;
         // Map old key to new namespaced key
         const newKey = oldKey === OLD_PREFIX + 'clusters'
             ? NEW_PREFIX + 'clusters'
             : NEW_PREFIX + oldKey.slice(OLD_PREFIX.length);
         // Write new key — old key intentionally not deleted yet
-        localStorage.setItem(newKey, value);
+        newtStorage.setItem(newKey, value);
         migrated++;
     });
 
-    localStorage.setItem(MIGRATION_COMPLETE_KEY, new Date().toISOString());
+    newtStorage.setItem(MIGRATION_COMPLETE_KEY, new Date().toISOString());
 
     // Restore interface
     document.getElementById('migrationBanner').classList.remove('active');
@@ -6516,7 +6755,7 @@ function migrationProceed() {
 // Called from Settings > Import & Export when user is ready to clean up.
 // Safe to run only after migration is confirmed complete.
 function cleanupOldKeys() {
-    if (!localStorage.getItem(MIGRATION_COMPLETE_KEY)) {
+    if (!newtStorage.getItem(MIGRATION_COMPLETE_KEY)) {
         alert('Complete the migration first before cleaning up old keys.');
         return;
     }
@@ -6530,17 +6769,17 @@ function cleanupOldKeys() {
         'Only do this after confirming your migrated data is intact.\n\n' +
         'This cannot be undone.'
     )) return;
-    oldKeys.forEach(key => localStorage.removeItem(key));
+    oldKeys.forEach(key => newtStorage.removeItem(key));
     showStatus('✅ Removed ' + oldKeys.length + ' old key(s). Storage is clean.', 'success');
 }
 
 // Track whether migration has run — useful for debugging
 function migrationStatus() {
-    const done = localStorage.getItem(MIGRATION_COMPLETE_KEY);
+    const done = newtStorage.getItem(MIGRATION_COMPLETE_KEY);
     const oldKeys = detectOldKeys();
     const newKeys = [];
-    for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
+    for (let i = 0; i < newtStorage.length; i++) {
+        const key = newtStorage.key(i);
         if (key && key.startsWith(NEW_PREFIX)) newKeys.push(key);
     }
 }
@@ -6710,7 +6949,7 @@ function toggleGeoGroup(show) {
             ? (id === 'r3-geo' ? 'flex' : 'block')
             : 'none';
     });
-    localStorage.setItem(STORAGE_PREFIX + 'toolbar_geo', show ? '1' : '0');
+    newtStorage.setItem(STORAGE_PREFIX + 'toolbar_geo', show ? '1' : '0');
 }
 
 // v1.27: Extra markup group (ab · nadd · supp) on the features row
@@ -6720,7 +6959,7 @@ function toggleExtraGroup(show) {
         if (!el) return;
         el.style.display = show ? (id === 'r2-extra' ? 'flex' : 'block') : 'none';
     });
-    localStorage.setItem(STORAGE_PREFIX + 'toolbar_extra', show ? '1' : '0');
+    newtStorage.setItem(STORAGE_PREFIX + 'toolbar_extra', show ? '1' : '0');
 }
 
 // (project creation handled by newProjectFlow(), below)
@@ -6747,14 +6986,14 @@ function suggestShortName(fullName) {
 // ═══════════════════════════════════════════════════════════════════
 // PROJECT REGISTRY — Step 5
 // Global registry of all projects; each project’s units live under
-// its own storagePrefix. Active project tracked in localStorage.
+// its own storagePrefix. Active project tracked in newtStorage (IndexedDB, v1.29).
 // ═══════════════════════════════════════════════════════════════════
 
 var GLOBAL_REGISTRY_KEY = 'newt_projects';
 var GLOBAL_ACTIVE_KEY   = 'newt_active_project';
 
 function getProjectRegistry() {
-    var saved = localStorage.getItem(GLOBAL_REGISTRY_KEY);
+    var saved = newtStorage.getItem(GLOBAL_REGISTRY_KEY);
     if (saved) { try { return JSON.parse(saved); } catch(e) {} }
     // Seed with ms_add_3965, incorporating any settings saved in previous sessions
     var _defaults3965 = { id: 'ms_add_3965',
@@ -6767,7 +7006,7 @@ function getProjectRegistry() {
                     colLeft: 'HTR Output', colRight: 'Corrected Text' } };
     // Merge previously saved settings (v29h) so name/shortName/colour survive migration
     var _savedCfg = {};
-    try { var _s = localStorage.getItem('newt_ms_add_3965_project_config');
+    try { var _s = newtStorage.getItem('newt_ms_add_3965_project_config');
           if (_s) _savedCfg = JSON.parse(_s); } catch(e) {}
     // savedCfg may override name/shortName/colour etc. but never id or storagePrefix
     var seed = [Object.assign({}, _defaults3965, _savedCfg,
@@ -6777,7 +7016,7 @@ function getProjectRegistry() {
 }
 
 function saveProjectRegistry(registry) {
-    localStorage.setItem(GLOBAL_REGISTRY_KEY, JSON.stringify(registry));
+    newtStorage.setItem(GLOBAL_REGISTRY_KEY, JSON.stringify(registry));
 }
 
 function getProjectRegistryEntry(id) {
@@ -6798,7 +7037,7 @@ function updateRegistryEntry(id, updates) {
 
 // Called once on load: restores the last active project
 function initActiveProject() {
-    var savedActive = localStorage.getItem(GLOBAL_ACTIVE_KEY);
+    var savedActive = newtStorage.getItem(GLOBAL_ACTIVE_KEY);
     var registry = getProjectRegistry();
     var found = null;
     for (var i = 0; i < registry.length; i++) {
@@ -6868,7 +7107,7 @@ function switchToProject(id) {
     _metaAfterLoad(null, null);
     ACTIVE_PROJECT_ID = id;
     STORAGE_PREFIX    = entry.storagePrefix || ('newt_' + id + '_');
-    localStorage.setItem(GLOBAL_ACTIVE_KEY, id);
+    newtStorage.setItem(GLOBAL_ACTIVE_KEY, id);
 
     // Merge into PROJECT_CONFIGS
     if (typeof PROJECT_CONFIGS !== 'undefined') {
@@ -6982,23 +7221,23 @@ function viewerToggleLock() {
 
     if (_viewerMode === 'iiif') {
         var key = _viewerLockKey(unitId);
-        if (localStorage.getItem(key) !== null) {
-            localStorage.removeItem(key);
+        if (newtStorage.getItem(key) !== null) {
+            newtStorage.removeItem(key);
             showStatus('Canvas lock removed for ' + unitId, 'success');
         } else {
-            localStorage.setItem(key, String(_viewerCanvasIdx));
+            newtStorage.setItem(key, String(_viewerCanvasIdx));
             showStatus('\u2713 Canvas ' + (_viewerCanvasIdx + 1) + ' locked to ' + unitId +
                        ' \u2014 will auto-jump here next time', 'success');
         }
     } else { // local
         var lkey = _viewerLocalLockKey(unitId);
-        if (localStorage.getItem(lkey) !== null) {
-            localStorage.removeItem(lkey);
+        if (newtStorage.getItem(lkey) !== null) {
+            newtStorage.removeItem(lkey);
             showStatus('Image lock removed for ' + unitId, 'success');
         } else {
             if (!_viewerLocalList.length) { showStatus('No local images loaded', 'error'); return; }
             var fname = _viewerLocalList[_viewerLocalIdx].file.name;
-            localStorage.setItem(lkey, fname);
+            newtStorage.setItem(lkey, fname);
             showStatus('\u2713 "' + fname + '" locked to ' + unitId +
                        ' \u2014 will auto-jump here next time', 'success');
         }
@@ -7010,13 +7249,13 @@ function _viewerUpdateLockButton(unitId) {
     // Check the appropriate lock depending on current mode
     var locked, tipOn, tipOff;
     if (_viewerMode === 'local') {
-        var fname = localStorage.getItem(_viewerLocalLockKey(unitId));
+        var fname = newtStorage.getItem(_viewerLocalLockKey(unitId));
         locked = fname !== null;
         tipOn  = 'Locked to "' + fname + '" \u2014 click to unlock';
         tipOff = 'Lock this unit to the current local image file';
     } else {
-        var lockIdx = parseInt(localStorage.getItem(_viewerLockKey(unitId)), 10);
-        locked = localStorage.getItem(_viewerLockKey(unitId)) !== null;
+        var lockIdx = parseInt(newtStorage.getItem(_viewerLockKey(unitId)), 10);
+        locked = newtStorage.getItem(_viewerLockKey(unitId)) !== null;
         tipOn  = 'Locked to canvas ' + (lockIdx + 1) + ' \u2014 click to unlock';
         tipOff = 'Lock this unit to current IIIF canvas';
     }
@@ -7045,6 +7284,7 @@ var _viewerRotation  = 0;
 
 var _viewerCanvasMap  = {};
 var _viewerCanvasList = [];
+var _viewerCanvasSvc  = [];   // v1.28: image service URL per canvas, by POSITION (labels are not unique, e.g. Trinity)
 var _viewerCanvasIdx  = 0;
 
 var _viewerLocalList  = [];
@@ -7155,7 +7395,7 @@ function _viewerShowSrc(src, label) {
 // ── IIIF mode ─────────────────────────────────────────────────────
 async function viewerFetchIIIF() {
     if (_viewerMode === 'iiif') {
-        _viewerMode = null; _viewerCanvasMap = {}; _viewerCanvasList = []; _viewerCanvasIdx = 0;
+        _viewerMode = null; _viewerCanvasMap = {}; _viewerCanvasList = []; _viewerCanvasSvc = []; _viewerCanvasIdx = 0;
         _viewerUpdateModeButtons(); _viewerShowPlaceholder('IIIF cleared');
         return;
     }
@@ -7176,11 +7416,11 @@ async function viewerFetchIIIF() {
         _viewerMode = 'iiif'; _viewerUpdateModeButtons();
         // Priority: 1. unit lock for current page  2. global last position  3. canvas 0
         var _curUnit = document.getElementById('folioId').value;
-        var _lockVal = _curUnit ? localStorage.getItem(_viewerLockKey(_curUnit)) : null;
+        var _lockVal = _curUnit ? newtStorage.getItem(_viewerLockKey(_curUnit)) : null;
         if (_lockVal !== null) {
             _viewerCanvasIdx = parseInt(_lockVal, 10); // jump straight to locked canvas
         } else {
-            var saved = parseInt(localStorage.getItem(_vPosKey()), 10);
+            var saved = parseInt(newtStorage.getItem(_vPosKey()), 10);
             _viewerCanvasIdx = (!isNaN(saved) && saved >= 0 && saved < _viewerCanvasList.length) ? saved : 0;
         }
         _viewerShowIIIFCanvas();
@@ -7193,23 +7433,24 @@ function _viewerShowIIIFCanvas() {
     if (!_viewerCanvasList.length) return;
     _viewerCanvasIdx = Math.max(0, Math.min(_viewerCanvasList.length - 1, _viewerCanvasIdx));
     var label = _viewerCanvasList[_viewerCanvasIdx];
-    var svcUrl = _viewerCanvasMap[label];
+    var svcUrl = _viewerCanvasSvc[_viewerCanvasIdx];   // v1.28: by position, not by label
     if (!svcUrl) return;
     var src = svcUrl + '/full/full/0/default.jpg';
     var lbl = label + '  (' + (_viewerCanvasIdx + 1) + ' / ' + _viewerCanvasList.length + ')';
     _viewerShowSrc(src, lbl);
-    try { localStorage.setItem(_vPosKey(), String(_viewerCanvasIdx)); } catch(e) {}
+    try { newtStorage.setItem(_vPosKey(), String(_viewerCanvasIdx)); } catch(e) {}
 }
 
 function buildCanvasMap(manifest) {
-    _viewerCanvasMap = {}; _viewerCanvasList = [];
+    _viewerCanvasMap = {}; _viewerCanvasList = []; _viewerCanvasSvc = [];
     try {
         var canvases = (manifest.sequences && manifest.sequences[0] && manifest.sequences[0].canvases) || manifest.items || [];
-        canvases.forEach(function(canvas) {
+        canvases.forEach(function(canvas, _ci) {
             var label = canvas.label || '';
             if (typeof label === 'object') { label = (label.en && (Array.isArray(label.en) ? label.en[0] : label.en)) || Object.values(label)[0] || ''; }
             if (Array.isArray(label)) label = label[0] || '';
             label = (label + '').trim();
+            if (!label) label = '[' + (_ci + 1) + ']';   // v1.28: unlabelled canvas keeps its place (was skipped, shifting later canvas numbers)
             var serviceUrl = '';
             try {
                 if (canvas.images && canvas.images[0]) {
@@ -7221,7 +7462,7 @@ function buildCanvasMap(manifest) {
                     serviceUrl = (svc && (svc['@id'] || svc.id)) || body.id || '';
                 }
             } catch(e2) {}
-            if (label && serviceUrl) { _viewerCanvasMap[label] = serviceUrl; _viewerCanvasList.push(label); }
+            if (label && serviceUrl) { _viewerCanvasMap[label] = serviceUrl; _viewerCanvasList.push(label); _viewerCanvasSvc.push(serviceUrl); }
         });
     } catch(e) { console.warn('Viewer: IIIF parse error:', e); }
     return _viewerCanvasList.length;
@@ -7248,7 +7489,7 @@ function viewerLoadLocal() {
         _viewerLocalIdx = 0; _viewerMode = 'local'; _viewerUpdateModeButtons();
         // Check for a filename lock on the current unit before showing first file
         var _curU = document.getElementById('folioId').value;
-        var _llock = _curU ? localStorage.getItem(_viewerLocalLockKey(_curU)) : null;
+        var _llock = _curU ? newtStorage.getItem(_viewerLocalLockKey(_curU)) : null;
         if (_llock) {
             for (var _li = 0; _li < _viewerLocalList.length; _li++) {
                 if (_viewerLocalList[_li].file.name === _llock) { _viewerLocalIdx = _li; break; }
@@ -7289,7 +7530,7 @@ function loadViewerImage(folioId) {
     if (!_viewerOpen || !_viewerMode) return;
     if (_viewerMode === 'local') {
         // 1. Check for a saved filename lock
-        var localLock = localStorage.getItem(_viewerLocalLockKey(folioId));
+        var localLock = newtStorage.getItem(_viewerLocalLockKey(folioId));
         if (localLock !== null && _viewerLocalList.length) {
             for (var li = 0; li < _viewerLocalList.length; li++) {
                 if (_viewerLocalList[li].file.name === localLock) {
@@ -7309,7 +7550,7 @@ function loadViewerImage(folioId) {
         _viewerUpdateLockButton(folioId);
     } else if (_viewerMode === 'iiif') {
         // 1. Check for a saved page-canvas lock (takes priority)
-        var lockVal = localStorage.getItem(_viewerLockKey(folioId));
+        var lockVal = newtStorage.getItem(_viewerLockKey(folioId));
         if (lockVal !== null) {
             _viewerCanvasIdx = parseInt(lockVal, 10);
             _viewerShowIIIFCanvas();
@@ -7642,7 +7883,7 @@ document.addEventListener('keydown', function(e) {
 
 // ── Import Optica JSON ────────────────────────────────────────────────────
 // Loads a preprocessed optica_units_v*.json, creates a new project in the
-// registry, writes all units to localStorage, and switches to the project.
+// registry, writes all units to newtStorage, and switches to the project.
 function importOpticaJSON() {
     var input = document.createElement('input');
     input.type = 'file'; input.accept = '.json';
@@ -7691,10 +7932,10 @@ function _doImportOptica(data) {
         )) return;
         // Remove existing unit data (keep project_config)
         var remove = [];
-        for (var k in localStorage) {
+        newtStorage.keys().forEach(function(k) {
             if (k.startsWith(prefix) && k !== prefix + 'project_config') remove.push(k);
-        }
-        remove.forEach(function(k) { localStorage.removeItem(k); });
+        });
+        remove.forEach(function(k) { newtStorage.removeItem(k); });
     }
 
     // Build project registry entry
@@ -7730,7 +7971,7 @@ function _doImportOptica(data) {
     }
     saveProjectRegistry(registry);
 
-    // Write units to localStorage
+    // Write units to newtStorage
     var stored = 0, skipped = 0;
     var ts = new Date().toISOString();
 
@@ -7767,7 +8008,7 @@ function _doImportOptica(data) {
             ['tier', 'timeSeconds', 'pageNote', 'cluster', 'clusterCert', 'proposedGrouping'].forEach(function(f) {
                 if (unit[f] !== undefined) _rec[f] = unit[f];   // v1.27
             });
-            localStorage.setItem(prefix + unit.id, JSON.stringify(_rec));
+            newtStorage.setItem(prefix + unit.id, JSON.stringify(_rec));
             stored++;
         } catch(err) {
             console.warn('Could not store unit', unit.id, err);
@@ -7781,7 +8022,7 @@ function _doImportOptica(data) {
     setTimeout(clearLegacyInlineWidths, 100);
     showStatus(
         '\u2713 Imported ' + stored + ' units into \u201c' + shortName + '\u201d' +
-        (skipped ? ' (' + skipped + ' skipped \u2014 localStorage full?)' : '') +
+        (skipped ? ' (' + skipped + ' skipped \u2014 newtStorage full?)' : '') +
         ' \u2014 data version ' + dataVer,
         'success'
     );
@@ -7880,7 +8121,7 @@ function openSettings() {
     showSettingsTab('info');
     _driveUpdateUI();
     var autoCb = document.getElementById('driveAutoCheckbox');
-    if (autoCb) autoCb.checked = (localStorage.getItem('newt_drive_autobackup') === '1');
+    if (autoCb) autoCb.checked = (newtStorage.getItem('newt_drive_autobackup') === '1');
     populateExportProjectDropdown();
 }
 
@@ -7939,9 +8180,10 @@ function populateSettingsFromConfig() {
     });
     updateEnhancementStatus();
     var hasOld = typeof OLD_PREFIX !== 'undefined' &&
-                 Object.keys(localStorage).some(function(k) { return k && k.startsWith && k.startsWith(OLD_PREFIX); });
+                 newtStorage.keys().some(function(k) { return k && k.startsWith && k.startsWith(OLD_PREFIX); });
     document.getElementById('sCleanupBlock').style.display = hasOld ? 'flex' : 'none';
     document.getElementById('sCleanupNote').style.display  = hasOld ? 'none' : 'block';
+    newtUpdateStorageMeter();
 }
 
 function saveSettings() {
@@ -7998,11 +8240,11 @@ function saveProjectConfig() {
         shelfmark: cfg.shelfmark, repository: cfg.repository,
         language: cfg.language, dateRange: cfg.dateRange, iiifUrl: cfg.iiifUrl,
         customFields: cfg.customFields || [], features: cfg.features, workflow: cfg.workflow || {} };
-    localStorage.setItem(STORAGE_PREFIX + 'project_config', JSON.stringify(toSave));
+    newtStorage.setItem(STORAGE_PREFIX + 'project_config', JSON.stringify(toSave));
 }
 
 function loadProjectConfig() {
-    var saved = localStorage.getItem(STORAGE_PREFIX + 'project_config');
+    var saved = newtStorage.getItem(STORAGE_PREFIX + 'project_config');
     if (!saved) return;
     try {
         var parsed = JSON.parse(saved);
@@ -8164,12 +8406,12 @@ function updateUnitCountDisplay() {
 
 function getAllProjectUnits() {
     var units = [];
-    for (var i = 0; i < localStorage.length; i++) {
-        var key = localStorage.key(i);
+    for (var i = 0; i < newtStorage.length; i++) {
+        var key = newtStorage.key(i);
         if (!key || !key.startsWith(STORAGE_PREFIX)) continue;
         var suffix = key.replace(STORAGE_PREFIX, '');
         if (['clusters','project_config'].indexOf(suffix) >= 0 || suffix.indexOf('toolbar_') === 0) continue;
-        try { units.push({ id: suffix, data: JSON.parse(localStorage.getItem(key)) }); } catch(e) {}
+        try { units.push({ id: suffix, data: JSON.parse(newtStorage.getItem(key)) }); } catch(e) {}
     }
     return units.sort(function(a,b) { return a.id.localeCompare(b.id, undefined, {numeric:true}); });
 }
@@ -8238,7 +8480,7 @@ function loadEnhancementData() {
         reader.onload = function(ev) {
             try {
                 var data = JSON.parse(ev.target.result);
-                if (data.clusters) localStorage.setItem(STORAGE_PREFIX + 'clusters', JSON.stringify(data.clusters));
+                if (data.clusters) newtStorage.setItem(STORAGE_PREFIX + 'clusters', JSON.stringify(data.clusters));
                 updateEnhancementStatus();
                 showStatus('Enhancement data loaded ✓', 'success');
             } catch(err) { showStatus('Invalid JSON: ' + err.message, 'error'); }
@@ -8250,7 +8492,7 @@ function loadEnhancementData() {
 
 function clearEnhancementData() {
     if (!confirm('Clear all enhancement data (clusters)? This cannot be undone.')) return;
-    localStorage.removeItem(STORAGE_PREFIX + 'clusters');
+    newtStorage.removeItem(STORAGE_PREFIX + 'clusters');
     updateEnhancementStatus();
     updateClusterBadge();
     showStatus('Enhancement data cleared', 'success');
@@ -8266,17 +8508,17 @@ function executeDeleteProject() {
     // Remove from registry
     var registry = getProjectRegistry().filter(function(p) { return p.id !== ACTIVE_PROJECT_ID; });
     saveProjectRegistry(registry);
-    // Delete all localStorage keys for this project
+    // Delete all newtStorage keys for this project
     var keys = [];
-    for (var i = 0; i < localStorage.length; i++) {
-        var k = localStorage.key(i);
+    for (var i = 0; i < newtStorage.length; i++) {
+        var k = newtStorage.key(i);
         if (k && k.startsWith(STORAGE_PREFIX)) keys.push(k);
     }
-    keys.forEach(function(k) { localStorage.removeItem(k); });
+    keys.forEach(function(k) { newtStorage.removeItem(k); });
     document.getElementById('sDeleteConfirm').style.display = 'none';
     closeSettings();
     if (registry.length > 0) { switchToProject(registry[0].id); }
-    else { location.reload(); }
+    else { newtStorage.flush().then(function() { location.reload(); }); }
 }
 
 function exportProjectMD() {
@@ -8324,11 +8566,11 @@ function exportProjectConfig() {
 function _buildFullBackupObject() {
     var backup = { _note: 'Newt full backup', _version: NEWT_VERSION,
         exported: new Date().toISOString(), data: {} };
-    for (var i = 0; i < localStorage.length; i++) {
-        var k = localStorage.key(i);
+    for (var i = 0; i < newtStorage.length; i++) {
+        var k = newtStorage.key(i);
         // Don't back up Drive connection state itself into the backup file
         if (k === 'newt_drive_autobackup') continue;
-        backup.data[k] = localStorage.getItem(k);
+        backup.data[k] = newtStorage.getItem(k);
     }
     return backup;
 }
@@ -8342,7 +8584,7 @@ function exportFullBackup() {
 
 // ── Restore full backup (v1.27) ───────────────────────────────────
 // Reverses exportFullBackup(): replaces ALL Newt data in this browser
-// (every localStorage key starting "newt") with the contents of a
+// (every newtStorage key starting "newt") with the contents of a
 // "Newt full backup" JSON file. Non-Newt keys on the same site are left
 // alone. The Drive auto-backup on/off setting is kept as it is, since
 // backups never contain it. A safety backup of the current state is
@@ -8400,24 +8642,24 @@ function _doRestoreFullBackup(backup, fileName) {
 
     // 2. Remove current Newt keys (keep the Drive auto-backup switch)
     var toRemove = [];
-    for (var i = 0; i < localStorage.length; i++) {
-        var k = localStorage.key(i);
+    for (var i = 0; i < newtStorage.length; i++) {
+        var k = newtStorage.key(i);
         if (k.indexOf('newt') === 0 && k !== 'newt_drive_autobackup') toRemove.push(k);
     }
-    toRemove.forEach(function(k) { localStorage.removeItem(k); });
+    toRemove.forEach(function(k) { newtStorage.removeItem(k); });
 
     // 3. Write the backup's keys exactly as stored
     var written = 0;
     keys.forEach(function(k) {
         if (k === 'newt_drive_autobackup') return;
         var v = backup.data[k];
-        localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
+        newtStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
         written++;
     });
 
     alert('Restored ' + written + ' entries from ' + fileName + '.\n\n' +
           'Newt will now reload to show the restored data.');
-    location.reload();
+    newtStorage.flush().then(function() { location.reload(); });
 }
 
 // ── Google Drive backup (Settings > Import & Export) ──────────────
@@ -8451,8 +8693,8 @@ function _driveUpdateUI() {
     if (autoRow) autoRow.style.display = connected ? '' : 'none';
     if (folderRow) folderRow.style.display = connected ? '' : 'none';
 
-    var teamFolderName = localStorage.getItem('newt_drive_team_folder_name');
-    var personalConfirmed = localStorage.getItem('newt_drive_personal_confirmed') === '1';
+    var teamFolderName = newtStorage.getItem('newt_drive_team_folder_name');
+    var personalConfirmed = newtStorage.getItem('newt_drive_personal_confirmed') === '1';
     var choiceMade = !!teamFolderName || personalConfirmed;
 
     if (folderStatus) {
@@ -8486,7 +8728,7 @@ function _driveInitClient(callback) {
                 _driveSilentAttempt = false;
                 if (resp && resp.access_token) {
                     _driveAccessToken = resp.access_token;
-                    localStorage.setItem('newt_drive_was_connected', '1');
+                    newtStorage.setItem('newt_drive_was_connected', '1');
                     _driveUpdateUI();
                     if (callback) callback(true);
                 } else {
@@ -8514,8 +8756,8 @@ function driveConnect() {
             google.accounts.oauth2.revoke(_driveAccessToken, function() {});
         }
         _driveAccessToken = null;
-        localStorage.removeItem('newt_drive_was_connected');
-        localStorage.setItem('newt_drive_autobackup', '0');
+        newtStorage.removeItem('newt_drive_was_connected');
+        newtStorage.setItem('newt_drive_autobackup', '0');
         _driveUpdateUI();
         showStatus('Disconnected from Google Drive', 'success');
         return;
@@ -8530,7 +8772,7 @@ function driveConnect() {
 // if Google can't reauth silently it simply does nothing (no error shown), and the
 // person just clicks Connect again next time they want to use it.
 function _driveTrySilentReconnect() {
-    if (localStorage.getItem('newt_drive_was_connected') !== '1') return;
+    if (newtStorage.getItem('newt_drive_was_connected') !== '1') return;
     if (typeof google === 'undefined' || !google.accounts || !google.accounts.oauth2) {
         // GIS script may not have loaded yet - try again shortly
         setTimeout(_driveTrySilentReconnect, 500);
@@ -8544,7 +8786,7 @@ function _driveTrySilentReconnect() {
 function _driveEnsureFolder(callback) {
     if (_driveFolderId) { callback(_driveFolderId); return; }
     // Prefer the shared team folder, if the person has already selected one via the picker
-    var teamFolderId = localStorage.getItem('newt_drive_team_folder_id');
+    var teamFolderId = newtStorage.getItem('newt_drive_team_folder_id');
     if (teamFolderId) { _driveFolderId = teamFolderId; callback(_driveFolderId); return; }
     // Fallback: no shared folder chosen yet - create/reuse a personal "Newt Backups" folder
     // in the person's own Drive, same as before the shared-folder feature existed.
@@ -8600,9 +8842,9 @@ function driveChooseSharedFolder() {
                     if (data.action === google.picker.Action.PICKED) {
                         var folder = data.docs[0];
                         _driveFolderId = folder.id;
-                        localStorage.removeItem('newt_drive_personal_confirmed');
-                        localStorage.setItem('newt_drive_team_folder_id', folder.id);
-                        localStorage.setItem('newt_drive_team_folder_name', folder.name);
+                        newtStorage.removeItem('newt_drive_personal_confirmed');
+                        newtStorage.setItem('newt_drive_team_folder_id', folder.id);
+                        newtStorage.setItem('newt_drive_team_folder_name', folder.name);
                         _driveUpdateUI();
                         showStatus('Backups will now be saved to: ' + folder.name, 'success');
                     }
@@ -8627,9 +8869,9 @@ function driveChooseSharedFolder() {
 function driveUsePersonalFolder() {
     // Explicit choice: clear any team folder, mark personal as deliberately confirmed
     // (not just a silent default) so the UI can show a definite status either way.
-    localStorage.removeItem('newt_drive_team_folder_id');
-    localStorage.removeItem('newt_drive_team_folder_name');
-    localStorage.setItem('newt_drive_personal_confirmed', '1');
+    newtStorage.removeItem('newt_drive_team_folder_id');
+    newtStorage.removeItem('newt_drive_team_folder_name');
+    newtStorage.setItem('newt_drive_personal_confirmed', '1');
     _driveFolderId = null;
     _driveUpdateUI();
     showStatus('Backups will be saved to your own personal "Newt Backups" folder', 'success');
@@ -8638,9 +8880,9 @@ function driveUsePersonalFolder() {
 function driveChangeFolderChoice() {
     // Reset to the "undecided" state so both choice buttons reappear.
     // Does not delete any existing backups already saved - just changes where future ones go.
-    localStorage.removeItem('newt_drive_personal_confirmed');
-    localStorage.removeItem('newt_drive_team_folder_id');
-    localStorage.removeItem('newt_drive_team_folder_name');
+    newtStorage.removeItem('newt_drive_personal_confirmed');
+    newtStorage.removeItem('newt_drive_team_folder_id');
+    newtStorage.removeItem('newt_drive_team_folder_name');
     _driveFolderId = null;
     _driveUpdateUI();
 }
@@ -8697,7 +8939,7 @@ function driveBackupNow(silent) {
 }
 
 function driveAutoBackupToggle(checkbox) {
-    localStorage.setItem('newt_drive_autobackup', checkbox.checked ? '1' : '0');
+    newtStorage.setItem('newt_drive_autobackup', checkbox.checked ? '1' : '0');
 }
 
 // ── Export a single project as re-importable JSON ──────────────────
@@ -8738,8 +8980,8 @@ function exportSingleProjectJSON() {
 
     var prefix = entry.storagePrefix || ('newt_' + projectId + '_');
     var units = [];
-    for (var i = 0; i < localStorage.length; i++) {
-        var key = localStorage.key(i);
+    for (var i = 0; i < newtStorage.length; i++) {
+        var key = newtStorage.key(i);
         if (!key.startsWith(prefix)) continue;
         var unitId = key.slice(prefix.length);
         // Same exclusion list as populateFolioDropdown() - skip non-unit housekeeping keys
@@ -8747,7 +8989,7 @@ function exportSingleProjectJSON() {
             unitId === 'clusters' || unitId.startsWith('toolbar_') ||
             unitId === 'enhancementVersion') continue;
         var raw;
-        try { raw = JSON.parse(localStorage.getItem(key)); }
+        try { raw = JSON.parse(newtStorage.getItem(key)); }
         catch (e) { continue; } // skip malformed/non-JSON entries silently
         if (!raw || typeof raw !== 'object' || !raw.timestamp) continue;
 
@@ -8807,18 +9049,18 @@ window.addEventListener('DOMContentLoaded', () => {
     updateClusterBadge();
     applyFeatureFlags();
     // Restore optional toolbar groups from saved prefs
-    const _geoSaved = localStorage.getItem(STORAGE_PREFIX + 'toolbar_geo');
+    const _geoSaved = newtStorage.getItem(STORAGE_PREFIX + 'toolbar_geo');
     if (_geoSaved === '1') {
         toggleGeoGroup(true);
         const _chk = document.getElementById('chkGeo');
         if (_chk) _chk.checked = true;
     }
-    if (localStorage.getItem(STORAGE_PREFIX + 'toolbar_layout') === '1') {
+    if (newtStorage.getItem(STORAGE_PREFIX + 'toolbar_layout') === '1') {
         toggleLayoutGroup(true);
         const _chkL = document.getElementById('chkLayout');
         if (_chkL) _chkL.checked = true;
     }
-    if (localStorage.getItem(STORAGE_PREFIX + 'toolbar_extra') === '1') {
+    if (newtStorage.getItem(STORAGE_PREFIX + 'toolbar_extra') === '1') {
         toggleExtraGroup(true);
         const _chkX = document.getElementById('chkExtra');
         if (_chkX) _chkX.checked = true;
@@ -8828,10 +9070,10 @@ window.addEventListener('DOMContentLoaded', () => {
 
 <!-- ═══════════════════════════════════════════════════════════════
      CLUSTER SYSTEM — v28
-     Three-layer architecture: localStorage ↔ interface ↔ JSON export
+     Three-layer architecture: newtStorage ↔ interface ↔ JSON export
      Proposition clusters (empirical) + Editorial groupings (scholarly)
      ═══════════════════════════════════════════════════════════════ -->
-<script>
+<script type="text/newt-deferred">
 
 // ═══════════════════════════════════════════════════════════════════
 // PROJECT CONFIG SYSTEM — v29b
@@ -8915,23 +9157,23 @@ function getScholarPerspectives(propRoman) {
     }));
 }
 
-// ── Cluster registry (localStorage) ──────────────────────────────────────
+// ── Cluster registry (newtStorage) ──────────────────────────────────────
 function getClusters() {
     try {
-        const raw = localStorage.getItem(STORAGE_PREFIX + 'clusters');
+        const raw = newtStorage.getItem(STORAGE_PREFIX + 'clusters');
         return raw ? JSON.parse(raw) : {};
     } catch(e) { return {}; }
 }
 
 function saveClusters(clusters) {
-    localStorage.setItem(STORAGE_PREFIX + 'clusters', JSON.stringify(clusters));
+    newtStorage.setItem(STORAGE_PREFIX + 'clusters', JSON.stringify(clusters));
 }
 
 // ── Per-folio cluster metadata (stored inside folio save data) ────────────
 function getFolioClusterData(folioId) {
     if (!folioId || folioId === '_new_' || folioId === '') return null;
     try {
-        const raw = localStorage.getItem(STORAGE_PREFIX + folioId);
+        const raw = newtStorage.getItem(STORAGE_PREFIX + folioId);
         if (!raw) return null;
         const data = JSON.parse(raw);
         return {
@@ -8945,13 +9187,13 @@ function getFolioClusterData(folioId) {
 function setFolioClusterData(folioId, clusterData) {
     if (!folioId || folioId === '_new_' || folioId === '') return;
     try {
-        const raw = localStorage.getItem(STORAGE_PREFIX + folioId);
+        const raw = newtStorage.getItem(STORAGE_PREFIX + folioId);
         if (!raw) return; // folio must be saved first
         const data = JSON.parse(raw);
         data.cluster          = clusterData.cluster;
         data.clusterCert      = clusterData.clusterCert;
         data.proposedGrouping = clusterData.proposedGrouping;
-        localStorage.setItem(STORAGE_PREFIX + folioId, JSON.stringify(data));
+        newtStorage.setItem(STORAGE_PREFIX + folioId, JSON.stringify(data));
     } catch(e) {
         showStatus('❌ Could not save cluster data: ' + e.message, 'error');
     }
@@ -9141,7 +9383,7 @@ const FOLIO_PROPOSITION_MAP = {
 };
 
 // ── Bundled clusters (from principia_manuscript_links_v4_1.json) ──────────
-// Pre-seeded into localStorage on first load. User-created clusters are
+// Pre-seeded into newtStorage on first load. User-created clusters are
 // preserved — seeding only adds entries that don't already exist.
 // Update this object when principia_manuscript_links.json is updated.
 const BUNDLED_CLUSTERS = {
@@ -9260,7 +9502,7 @@ function syncStoragePrefix() {
     STORAGE_PREFIX = getActiveProject().storagePrefix;
 }
 
-// Seed bundled clusters into localStorage on first load (non-destructive)
+// Seed bundled clusters into newtStorage on first load (non-destructive)
 function seedBundledClusters() {
     const existing = getClusters();
     let changed = false;
@@ -9279,7 +9521,7 @@ function saveClusterAssignment() {
     if (!folioId || folioId === '' || folioId === '_new_') return;
 
     // Check folio is saved
-    if (!localStorage.getItem(STORAGE_PREFIX + folioId)) {
+    if (!newtStorage.getItem(STORAGE_PREFIX + folioId)) {
         showStatus('❌ Please save the folio first (💾 Save Work) before assigning a cluster.', 'error');
         return;
     }
@@ -9393,8 +9635,8 @@ document.addEventListener('DOMContentLoaded', () => {
 function exportClusterJSON() {
     const clusters = getClusters();
     const folioKeys = [];
-    for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
+    for (let i = 0; i < newtStorage.length; i++) {
+        const key = newtStorage.key(i);
         if (key.startsWith(STORAGE_PREFIX) && key !== STORAGE_PREFIX + 'clusters') {
             folioKeys.push(key.replace(STORAGE_PREFIX, ''));
         }
@@ -9715,6 +9957,13 @@ function exportClusterJSON() {
       <span class="s-section-label">Enhancement data</span>
       <div id="sEnhStatus"></div>
       <button class="s-add-btn" onclick="loadEnhancementData()" style="margin-bottom:14px">Load enhancement data (JSON)&#x2026;</button>
+      <div class="s-divider"></div>
+      <span class="s-section-label">Storage</span>
+      <div class="s-note" id="sStorageMeter" style="display:block; line-height:1.5"></div>
+      <div class="s-exp-block" onclick="newtFreeOldStorage()" id="sFreeOldBlock" style="display:none">
+        <div><div class="s-exp-name">Free the old storage</div><div class="s-exp-desc">Remove the old copy of Newt data from localStorage (v1.28 and before will then show no data)</div></div>
+        <span style="color:#c0392b">&#x2715;</span>
+      </div>
       <div class="s-divider"></div>
       <span class="s-section-label">Cleanup</span>
       <div class="s-exp-block" onclick="cleanupOldKeys()" id="sCleanupBlock" style="display:none">
